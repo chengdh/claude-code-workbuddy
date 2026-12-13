@@ -1,0 +1,17 @@
+[Unit]
+Description=WorkBuddy AI bridge for Claude Code
+Documentation=https://github.com/chengdh/claude-code-workbuddy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/wbctl serve
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

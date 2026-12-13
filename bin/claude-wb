@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run Claude Code against the WorkBuddy bridge profile.
+#
+#   claude-wb                 interactive session
+#   claude-wb -p "hello"      one-shot
+#
+# Plain `claude` keeps whatever profile you already had (e.g. Volcano Ark).
+set -eu
+
+cfg="${WORKBUDDY_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-code-workbuddy}"
+settings="${WB_SETTINGS:-$cfg/settings.json}"
+
+if ! command -v claude >/dev/null 2>&1; then
+  echo "claude-wb: 'claude' is not on PATH (install claude-code first)" >&2
+  exit 127
+fi
+if [ ! -f "$settings" ]; then
+  echo "claude-wb: $settings is missing -- run 'wbctl settings' first" >&2
+  exit 1
+fi
+
+exec claude --settings "$settings" "$@"

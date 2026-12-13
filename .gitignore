@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+dist/
+pkg/
+src/repo/
+*.pkg.tar.zst
+*.log
+*.bak

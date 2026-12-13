@@ -1,0 +1,21 @@
+post_install() {
+  cat <<'EOF'
+The bridge is installed but not running yet:
+
+  wbctl login                        # sign in to WorkBuddy
+  systemctl --user enable --now wb-bridge
+  claude-wb                          # start Claude Code through the bridge
+
+Plain `claude` is left untouched. See /usr/share/doc/claude-code-workbuddy/README.md.
+EOF
+}
+
+post_upgrade() {
+  systemctl --user daemon-reload 2>/dev/null || true
+  systemctl --user try-restart wb-bridge.service 2>/dev/null || true
+}
+
+pre_remove() {
+  systemctl --user disable --now wb-bridge.service 2>/dev/null || true
+  systemctl --user daemon-reload 2>/dev/null || true
+}

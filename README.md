@@ -1,0 +1,141 @@
+# claude-code-workbuddy
+
+让 **Claude Code** 跑在 **WorkBuddy AI（国内版）** 上。
+
+Claude Code 只会说 Anthropic Messages 协议，WorkBuddy 的网关只提供 OpenAI Chat Completions 且强制流式。本项目是一个**本地转换代理**：监听 `127.0.0.1:4318`，把 `/v1/messages` 双向翻译成 `/v2/chat/completions`，并补齐两类 Claude Code 特有的坑。
+
+装完之后：
+
+```bash
+claude-wb            # Claude Code × WorkBuddy
+claude               # 原来的配置（例如火山方舟）完全不动
+```
+
+## 为什么不是简单的协议翻译
+
+直接转发会被网关按指纹拦掉（`11128 Illegal API invocation from an unapproved channel`）。本项目把 opencode 插件 [opencode-workbuddy-connect](https://github.com/leezone/opencode-workbuddy-connect) 里踩过的坑都移植过来了：
+
+| 能力 | 说明 |
+| --- | --- |
+| 指纹清洗 | Claude Code 系统提示里带 `x-anthropic-billing-header: cc_version=…`、`github.com/anthropics/…` 等固定串，网关按字节黑名单拦截。逐句改写一个词即可放行，指令语义不变 |
+| 中立提示兜底 | 万一仍被拦，自动改用中立系统提示重试一次 |
+| 工具调用修复 | DeepSeek 系后端会把工具调用吐成 `<｜｜DSML｜｜ calls>` 文本，代理还原成标准 `tool_use`，否则工具永远不会执行 |
+| 模型映射 | `--model opus` 这类 Claude 名字自动映射到可用的 WorkBuddy 模型，不再报 `model not allowed` |
+| max_tokens 截断 | flash 系列按官方客户端上限截到 16k，避免输出死循环和 400 |
+| 思考强度 | Claude Code 的 `thinking.budget_tokens` → 后端的 `reasoning_effort` |
+| 图片 | Anthropic `image` 块转成 `image_url`，不再丢图 |
+| usage / count_tokens | 回传真实 token 用量，并实现 `/v1/messages/count_tokens` |
+| 错误映射 | 上游 11102/11128/11140/6004/6021/11115/11101 等映射成 Anthropic 标准错误类型，429/529 让 Claude Code 自己退避重试 |
+
+## 安装
+
+### 方式一：安装脚本（任意 Linux）
+
+```bash
+git clone https://github.com/chengdh/claude-code-workbuddy
+cd claude-code-workbuddy
+./install.sh              # 装到 ~/.local，并注册 systemd 用户服务
+```
+
+选项：
+
+```bash
+./install.sh --no-service # 只装文件，不碰 systemd
+./install.sh --start      # 装完立刻启动
+PREFIX=/usr sudo ./install.sh   # 系统级安装
+```
+
+### 方式二：Arch Linux 包
+
+```bash
+cd claude-code-workbuddy
+makepkg -si
+sudo systemctl --user enable --now wb-bridge   # 或用 wbctl service enable
+```
+
+依赖：`python >= 3.9`、`claude`（claude-code）。仅用标准库，不需要 pip 包。
+
+## 登录
+
+WorkBuddy 没有公开的 API Key，凭据来自浏览器扫码/登录：
+
+```bash
+wbctl login
+```
+
+它会打印一个 URL，在**任意设备**的浏览器里打开并确认即可。凭据保存在
+`~/.config/claude-code-workbuddy/workbuddy-bridge-auth.json`（权限 600），
+过期前会自动用 refresh token 续期。
+
+## 使用
+
+```bash
+claude-wb                         # 交互模式
+claude-wb -p "只回复 ok"           # 单次
+claude-wb --model glm-5.3         # 换 WorkBuddy 模型
+```
+
+`claude-wb` 等价于 `claude --settings ~/.config/claude-code-workbuddy/settings.json`，
+所以**不会覆盖**你原有的 `~/.claude/settings.json`。
+
+## 服务管理
+
+```bash
+wbctl status          # 凭据、服务、代理健康度
+wbctl start|stop|restart
+wbctl service install # 生成 systemd 用户单元
+wbctl service enable  # 开机自启
+wbctl service disable
+wbctl doctor          # 一键排障
+wbctl models          # 支持的模型与窗口
+wbctl settings        # 重新生成 Claude Code 配置
+wbctl logout
+```
+
+没有 systemd 的环境下，`wbctl start/stop` 会退化成 pid 文件方式。
+
+## 配置项
+
+| 环境变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `WORKBUDDY_BRIDGE_PORT` | `4318` | 本地监听端口 |
+| `WORKBUDDY_DEFAULT_MODEL` | `deepseek-v4-flash` | 未知模型名的兜底模型 |
+| `WORKBUDDY_MODEL` | 空 | 强制所有请求使用该模型 |
+| `WORKBUDDY_REASONING_EFFORT` | 空 | 覆盖 `low/medium/high/xhigh/max` |
+| `WORKBUDDY_DEVICE_TOKEN` | 空 | 透传 TuringShield 设备 token（一般不需要） |
+| `WORKBUDDY_CONFIG_DIR` | `~/.config/claude-code-workbuddy` | 配置/凭据目录 |
+| `WORKBUDDY_NO_SANITIZE` | 空 | `1` 关闭指纹清洗（排障用） |
+
+## 排障
+
+**`wbctl status` 说 bridge unreachable** — 服务没起：`wbctl service enable` 或 `wbctl start`。
+
+**`not_logged_in`** — `wbctl login`。
+
+**`channel_refused` / `11128`** — 请求里仍有未清洗的客户端指纹；先 `wbctl doctor`，再考虑 `WORKBUDDY_NO_SANITIZE=0`（默认就是开）。
+
+**`model_blocked` / `11102`** — 该账号没有这个模型；`wbctl models` 里挑一个，或让它走默认。
+
+**`session_dead` / `12153`** — 登录态失效：`wbctl login` 重新登录。
+
+**`prompt_too_long` / `11115`** — 会话超出模型窗口，让 Claude Code compact（`/compact`）或换大窗口模型。
+
+## 安全说明
+
+- 代理只监听 `127.0.0.1`，不对外暴露。
+- 凭据文件权限 `0600`，只存在本机；仓库里不含任何凭据。
+- 不收集遥测；日志只写 stderr（systemd 下进 journal）。
+- 这是把**你自己的 WorkBuddy 账号**接到**你自己的 Claude Code**，计费、限流都按该账号的规则走。
+
+## 卸载
+
+```bash
+./uninstall.sh           # 保留凭据
+./uninstall.sh --purge   # 连凭据一起删
+```
+
+Arch 包：`sudo pacman -Rns claude-code-workbuddy`。
+
+## 许可
+
+MIT。协议细节来自 [opencode-workbuddy-connect](https://github.com/leezone/opencode-workbuddy-connect)（MIT），同样以 MIT 发布。
