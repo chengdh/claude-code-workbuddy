@@ -39,7 +39,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = "https://www.workbuddy.cn"
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 # Everything this bridge owns (credential, settings) lives under one directory.
 CONFIG_DIR = os.path.expanduser(
     os.environ.get("WORKBUDDY_CONFIG_DIR")
@@ -950,8 +950,33 @@ def emit_text(st, text):
     return out
 
 
-def emit_tool_call(st, call_id, name, args_json):
+def close_reason(st):
+    """Close an open thinking block, advancing the block index.
+
+    Every block start must be followed by a stop on the same index before the next
+    block starts. Missing this made a tool call open on the thinking block's index,
+    which the client reports as "The response stream was malformed."
+    """
+    if not st.reason_open:
+        return b""
+    st.reason_open = False
+    ev = anthropic_event("content_block_stop", {"type": "content_block_stop", "index": st.index})
+    st.index += 1
+    return ev
+
+
+def close_pending(st):
+    """Close any open text / thinking / streaming tool blocks before a new turn."""
     out = close_text(st)
+    out += close_reason(st)
+    for idx in sorted(st.tool_blocks.values()):
+        out += anthropic_event("content_block_stop", {"type": "content_block_stop", "index": idx})
+    st.tool_blocks.clear()
+    return out
+
+
+def emit_tool_call(st, call_id, name, args_json):
+    out = close_pending(st)
     st.saw_tool = True
     out += content_start(st, {"type": "tool_use", "id": call_id, "name": name})
     if args_json:
@@ -972,10 +997,7 @@ def handle_chunk(st, chunk):
     reasoning = delta.get("reasoning_content")
     if reasoning:
         if not st.reason_open:
-            out += close_text(st)
-            for idx in sorted(st.tool_blocks.values()):
-                out += anthropic_event("content_block_stop", {"type": "content_block_stop", "index": idx})
-            st.tool_blocks.clear()
+            out += close_pending(st)
             st.reason_open = True
             out += content_start(st, {"type": "thinking", "signature": ""})
         out += anthropic_event("content_block_delta", {"type": "content_block_delta", "index": st.index,
@@ -996,12 +1018,13 @@ def handle_chunk(st, chunk):
     if structured and st.repair.enabled:
         # A real structured call showed up: never let the repair layer touch
         # anything after this point, and hand back whatever it was holding.
+        out += close_pending(st)
         out += emit_text(st, st.repair.retire())
     for tc in structured:
         oa_idx = tc.get("index", 0)
         fn = tc.get("function") or {}
         if oa_idx not in st.tool_blocks:
-            out += close_text(st)
+            out += close_pending(st)
             st.saw_tool = True
             st.tool_blocks[oa_idx] = st.index
             out += content_start(st, {"type": "tool_use",
@@ -1019,10 +1042,7 @@ def handle_chunk(st, chunk):
 def close_all(st):
     out = b""
     out += emit_text(st, st.repair.flush())
-    if st.reason_open:
-        out += anthropic_event("content_block_stop", {"type": "content_block_stop", "index": st.index})
-        st.index += 1
-        st.reason_open = False
+    out += close_reason(st)
     out += close_text(st)
     for idx in sorted(st.tool_blocks.values()):
         out += anthropic_event("content_block_stop", {"type": "content_block_stop", "index": idx})

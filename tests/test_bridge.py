@@ -142,6 +142,78 @@ check("legal pair preserved", [m["role"] for m in oa["messages"][1:]],
       ["user", "assistant", "tool"])
 check("legal pair id", oa["messages"][-1]["tool_call_id"], "t2")
 
+# --- stream block structure -------------------------------------------------------
+# Claude Code reports "The response stream was malformed" when two blocks share an
+# index or a block is opened twice without a stop. Walk every sequence here.
+def stream_events(chunks):
+    st = b.StreamState("deepseek-v4.1-flash", set())
+    raw = b.message_start(st) + b"".join(b.handle_chunk(st, c) for c in chunks) + b.close_all(st)
+    events = []
+    for frame in raw.decode().split("\n\n"):
+        if not frame.startswith("event:"):
+            continue
+        head, _, data = frame.partition("\ndata: ")
+        events.append((head[6:].strip(), json.loads(data)))
+    return events
+
+
+def well_formed(events):
+    opened, stopped = set(), set()
+    for name, d in events:
+        idx = d.get("index")
+        if name == "content_block_start":
+            if idx in opened:
+                return "index %s opened twice" % idx
+            opened.add(idx)
+        elif name == "content_block_stop":
+            if idx not in opened or idx in stopped:
+                return "stop without a live start at %s" % idx
+            stopped.add(idx)
+    for idx in opened - stopped:
+        return "index %s never stopped" % idx
+    return None
+
+
+chunks = [
+    {"choices": [{"delta": {"reasoning_content": "think"}}]},
+    {"choices": [{"delta": {"reasoning_content": "ing"}}]},
+    {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1",
+                                            "function": {"name": "Bash",
+                                                         "arguments": "{\"command\":\"ls\"}"}}]}}]},
+    {"choices": [{"delta": {}, "finish_reason": "tool_use"}]},
+]
+events = stream_events(chunks)
+check("thinking then tool keeps its own index", well_formed(events), None)
+starts = [d["content_block"]["type"] for n, d in events if n == "content_block_start"]
+check("thinking and tool both started", starts, ["thinking", "tool_use"])
+check("tool uses a later index",
+      [d["index"] for n, d in events if n == "content_block_start"], [0, 1])
+
+# Text, then reasoning, then text: every block closes before the next opens.
+events = stream_events([
+    {"choices": [{"delta": {"content": "hello"}}]},
+    {"choices": [{"delta": {"reasoning_content": "hmm"}}]},
+    {"choices": [{"delta": {"content": " world"}}]},
+    {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+])
+check("text/thinking/text is well formed", well_formed(events), None)
+check("text/thinking/text starts",
+      [d["content_block"]["type"] for n, d in events if n == "content_block_start"],
+      ["text", "thinking", "text"])
+
+# Markup-repaired calls must also not collide with an open thinking block.
+events = stream_events([
+    {"choices": [{"delta": {"reasoning_content": "planning"}}]},
+    {"choices": [{"delta": {"content": "<\uff5c\uff5cDSML\uff5c\uff5c calls>"
+                                       "<\uff5c\uff5cDSML\uff5c\uff5c invoke name=\"Bash\">"
+                                       "<\uff5c\uff5cDSML\uff5c\uff5c parameter name=\"command\" "
+                                       "string=\"true\">ls</\uff5c\uff5cDSML\uff5c\uff5c parameter>"
+                                       "</\uff5c\uff5cDSML\uff5c\uff5c invoke>"
+                                       "</\uff5c\uff5cDSML\uff5c\uff5c calls>"}}]},
+    {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+])
+check("repaired call is well formed", well_formed(events), None)
+
 # Tool-search references have no text; they should not become an empty tool body.
 oa = b.to_openai({"model": "glm-5.3", "messages": [
     {"role": "assistant", "content": [
