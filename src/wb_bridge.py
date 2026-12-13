@@ -39,7 +39,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = "https://www.workbuddy.cn"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 # Everything this bridge owns (credential, settings) lives under one directory.
 CONFIG_DIR = os.path.expanduser(
     os.environ.get("WORKBUDDY_CONFIG_DIR")
@@ -310,6 +310,10 @@ def content_to_text(content):
             parts.append(block.get("text", ""))
         elif block.get("type") == "image":
             parts.append("[image omitted]")
+        elif block.get("type") == "tool_reference":
+            parts.append("[tool: %s]" % block.get("tool_name", "unknown"))
+        elif block.get("type") == "tool_result":
+            parts.append(content_to_text(block.get("content")))
     return "".join(parts)
 
 
@@ -382,6 +386,12 @@ def convert_messages(body):
     for m in body.get("messages") or []:
         role = m.get("role")
         content = m.get("content")
+        if role == "system":
+            # Claude Code puts mid-conversation notices (plan mode, auto mode,
+            # environment) in a `system` role history message. OpenAI only
+            # tolerates a single leading system message; later ones are rejected
+            # with "Invalid request parameters". Replay them as user text.
+            role = "user"
         if isinstance(content, str):
             msgs.append({"role": role, "content": sanitize_text(content)})
             continue
@@ -405,11 +415,33 @@ def convert_messages(body):
                 })
             elif t == "tool_result":
                 c = block.get("content")
+                if isinstance(c, list) and all(
+                        isinstance(x, dict) and x.get("type") == "tool_reference" for x in c):
+                    # Tool-search results carry tool definitions instead of output;
+                    # there is no text to forward, so mark it rather than sending "".
+                    c = "[tool definitions returned]"
+                if isinstance(c, str):
+                    text_content, result_images = c, []
+                else:
+                    text_content, result_images = content_to_text(c), []
+                    for x in c or []:
+                        if isinstance(x, dict) and x.get("type") == "image":
+                            part = image_part(x)
+                            if part:
+                                result_images.append(part)
                 tool_results.append({
                     "role": "tool",
                     "tool_call_id": block.get("tool_use_id"),
-                    "content": sanitize_text(content_to_text(c) if not isinstance(c, str) else c),
+                    "content": sanitize_text(text_content),
                 })
+                if result_images:
+                    # A `tool` message is text-only; images a tool produced are
+                    # replayed in their own user turn right after it.
+                    tool_results.append({
+                        "role": "user",
+                        "content": ([{"type": "text", "text": "[images from the tool result above]"}]
+                                    + result_images),
+                    })
         if role == "assistant":
             # content stays a string even for a pure tool-call turn: null breaks
             # the upstream's tool_call_id matching (transform.ts).
@@ -427,7 +459,97 @@ def convert_messages(body):
             msgs.extend(tool_results)
     if not msgs or msgs[0].get("role") != "system":
         msgs.insert(0, {"role": "system", "content": "You are a helpful assistant."})
-    return msgs
+    return settle_tool_calls(repair_tool_messages(reorder_tool_runs(msgs)))
+
+
+def repair_tool_messages(msgs):
+    """Make every tool message point at a declared tool_call, as OpenAI requires.
+
+    Claude Code replays its history verbatim, and a turn can hold a `tool` message
+    whose matching `tool_calls` entry belongs to an assistant message the client
+    already dropped (session resume, /clear, a retried turn, a compaction). The
+    upstream rejects that with "tool calls and tool results do not match". A tool
+    message is only legal directly after the assistant turn declaring it, so any
+    result that is not part of that declaration is replayed as an ordinary user
+    message (text and images intact) instead of being thrown away. Returns a new
+    list; input is not mutated.
+    """
+    out = []
+    for msg in msgs:
+        role = msg.get("role")
+        if role == "assistant":
+            out.append(msg)
+            continue
+        if role == "tool":
+            declared = set()
+            if out and out[-1].get("role") == "assistant":
+                declared = set(tc.get("id") for tc in out[-1].get("tool_calls") or [])
+            if msg.get("tool_call_id") in declared:
+                out.append(msg)
+                continue
+            out.append({"role": "user", "content": msg.get("content") or "[tool result omitted]"})
+            continue
+        out.append(msg)
+    return reorder_tool_runs(out)
+
+
+def reorder_tool_runs(msgs):
+    """Move a stray run of tool messages in front of the user text that follows it.
+
+    `convert_messages` emits the visible text of a turn before the tool results of
+    that same turn. A tool run the assistant did not declare belongs before that
+    text, not after it, so the turn reads "results, then your note". Only rearranges
+    adjacent messages; nothing is dropped.
+    """
+    out = []
+    i = 0
+    while i < len(msgs):
+        msg = msgs[i]
+        if msg.get("role") == "user" and i + 1 < len(msgs) and msgs[i + 1].get("role") == "tool":
+            run = []
+            j = i + 1
+            while j < len(msgs) and msgs[j].get("role") == "tool":
+                run.append(msgs[j])
+                j += 1
+            out.extend(run)
+            out.append(msg)
+            i = j
+            continue
+        out.append(msg)
+        i += 1
+    return out
+
+
+def settle_tool_calls(msgs):
+    """Every declared tool_call must be answered before the next message.
+
+    Claude Code can emit two assistant turns in a row (a tool_call followed by
+    plain text) in history, which leaves the call unanswered; the upstream then
+    answers "tool calls and tool results do not match". Unanswered calls are
+    dropped from the assistant message - the model still sees what was asked in
+    the text and no longer sees a call that never ran. Returns a new list.
+    """
+    out = []
+    for i, msg in enumerate(msgs):
+        if msg.get("role") != "assistant" or not msg.get("tool_calls"):
+            out.append(msg)
+            continue
+        answered = set()
+        j = i + 1
+        while j < len(msgs) and msgs[j].get("role") == "tool":
+            answered.add(msgs[j].get("tool_call_id"))
+            j += 1
+        kept = [tc for tc in msg["tool_calls"] if tc.get("id") in answered]
+        if len(kept) == len(msg["tool_calls"]):
+            out.append(msg)
+            continue
+        if not kept:
+            out.append({"role": "assistant", "content": msg.get("content") or ""})
+            continue
+        trimmed = dict(msg)
+        trimmed["tool_calls"] = kept
+        out.append(trimmed)
+    return out
 
 
 def to_openai(body):
@@ -1161,6 +1283,8 @@ class Handler(BaseHTTPRequestHandler):
         if rid:
             parts.append("[%s]" % rid)
         message = "WorkBuddy %s: %s" % (kind, " -- ".join(parts))
+        if code >= 400:
+            sys.stderr.write("[bridge] error %d %s: %s\n" % (code, kind, message[:600]))
         payload = json.dumps({"type": "error", "error": {"type": etype, "message": message}}).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")

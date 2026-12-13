@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 UNIT_NAME = "wb-bridge.service"
 BASE = "https://www.workbuddy.cn"
 UA = "CLI/2.63.2 CodeBuddy/2.63.2"

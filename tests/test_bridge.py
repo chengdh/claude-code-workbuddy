@@ -104,6 +104,55 @@ check("assistant content is a string", oa["messages"][1]["content"], "")
 check("tool_calls preserved", oa["messages"][1]["tool_calls"][0]["function"]["name"], "Bash")
 check("tool result role", oa["messages"][2]["role"], "tool")
 
+# A tool result whose tool_use is not in the preceding assistant turn (session resume,
+# /clear, compaction) must not reach the upstream as an orphan tool message.
+oa = b.to_openai({"model": "glm-5.3", "messages": [
+    {"role": "user", "content": "hi"},
+    {"role": "user", "content": [
+        {"type": "text", "text": "继续"},
+        {"type": "tool_result", "tool_use_id": "orphan-1", "content": "stale output"}]},
+]})
+check("orphan tool result replayed as user", [m["role"] for m in oa["messages"][1:]],
+      ["user", "user", "user"])
+check("orphan tool result keeps text", oa["messages"][2]["content"], "stale output")
+check("no orphan tool ids", [m for m in oa["messages"] if m["role"] == "tool"], [])
+
+# A tool result whose assistant tool_call was never answered (two assistant turns
+# in a row) is dropped, so the call never reaches the upstream unanswered.
+oa = b.to_openai({"model": "glm-5.3", "messages": [
+    {"role": "user", "content": "go"},
+    {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "lost", "name": "Bash", "input": {}}]},
+    {"role": "assistant", "content": [{"type": "text", "text": "thinking louder"}]},
+    {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "lost", "content": "ran late"}]},
+]})
+check("unanswered call dropped", oa["messages"][2].get("tool_calls"), None)
+check("late result becomes user", oa["messages"][-1], {"role": "user", "content": "ran late"})
+
+# A legal pair still round-trips.
+oa = b.to_openai({"model": "glm-5.3", "messages": [
+    {"role": "user", "content": "go"},
+    {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "t2", "name": "Bash", "input": {}}]},
+    {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t2", "content": "done"}]},
+]})
+check("legal pair preserved", [m["role"] for m in oa["messages"][1:]],
+      ["user", "assistant", "tool"])
+check("legal pair id", oa["messages"][-1]["tool_call_id"], "t2")
+
+# Tool-search references have no text; they should not become an empty tool body.
+oa = b.to_openai({"model": "glm-5.3", "messages": [
+    {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "t3", "name": "ToolSearch", "input": {}}]},
+    {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t3",
+         "content": [{"type": "tool_reference", "tool_name": "WebSearch"}]}]},
+]})
+check("tool reference is not empty", oa["messages"][2]["content"],
+      "[tool definitions returned]")
+
 oa = b.to_openai({"model": "glm-5.3", "messages": [{"role": "user", "content": [
     {"type": "text", "text": "look"},
     {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
