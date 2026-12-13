@@ -1,15 +1,41 @@
 # claude-code-workbuddy
 
-让 **Claude Code** 跑在 **WorkBuddy AI（国内版）** 上。
+让 **Claude Code** 用上 **WorkBuddy AI（国内版）**，并且**保留你原有的后端**（例如火山方舟 Agent Plan）。
 
-Claude Code 只会说 Anthropic Messages 协议，WorkBuddy 的网关只提供 OpenAI Chat Completions 且强制流式。本项目是一个**本地转换代理**：监听 `127.0.0.1:4318`，把 `/v1/messages` 双向翻译成 `/v2/chat/completions`，并补齐两类 Claude Code 特有的坑。
+装完之后只有一条命令、一份配置：
 
-装完之后：
-
-```bash
-claude-wb            # Claude Code × WorkBuddy
-claude               # 原来的配置（例如火山方舟）完全不动
+```text
+claude            # 在 Claude Code 里 /model 就能切 WorkBuddy 或原来的模型
 ```
+
+Claude Code 一次会话只有一个 `ANTHROPIC_BASE_URL`，而 WorkBuddy 只提供 OpenAI Chat Completions。
+本项目是一个**本地路由代理**（监听 `127.0.0.1:4318`），按模型名分流：
+
+```text
+                        ┌── model 以 wb/ 开头 ──► 翻译成 /v2/chat/completions ──► WorkBuddy
+claude ──/v1/messages──►│
+                        └── 其它模型 ───────────► 原样透传 ────────────────────► 你的原后端（方舟等）
+```
+
+`wb/` 前缀解决了两家模型重名的问题（`deepseek-v4-flash`、`glm-5.3`、`kimi-k2.8-preview` 在两边都有）。
+
+## /model 里有什么
+
+安装时会把 8 个 WorkBuddy 模型追加到 Claude Code 的 `modelPicker`，和你原有的模型并列：
+
+| `wb/` 模型 | 窗口 | 说明 |
+| --- | --- | --- |
+| `wb/deepseek-v4-flash` | 1M | 快、便宜，默认 |
+| `wb/deepseek-v4.1-flash` | 1M | 新版 flash |
+| `wb/deepseek-v4-pro` | 1M | 强推理 |
+| `wb/glm-5.3` | 1M | 长上下文 |
+| `wb/glm-5.2` | 1M | 通用 |
+| `wb/kimi-k2.7` | 256k | |
+| `wb/kimi-k2.8-preview` | 1M | |
+| `wb/minimax-m3` | 512k | |
+
+`/model` 里回车保存的选择会成为新会话默认值；`s` 只对当前会话生效。
+`wbctl models --probe` 可以逐个实测你的账号能不能用。
 
 ## 为什么不是简单的协议翻译
 
@@ -24,7 +50,7 @@ claude               # 原来的配置（例如火山方舟）完全不动
 | max_tokens 截断 | flash 系列按官方客户端上限截到 16k，避免输出死循环和 400 |
 | 思考强度 | Claude Code 的 `thinking.budget_tokens` → 后端的 `reasoning_effort` |
 | 图片 | Anthropic `image` 块转成 `image_url`，不再丢图 |
-| usage / count_tokens | 回传真实 token 用量，并实现 `/v1/messages/count_tokens` |
+| usage / count_tokens | 回写真实 token 用量；WorkBuddy 模型本地估算，其它模型转发给原后端 |
 | 错误映射 | 上游 11102/11128/11140/6004/6021/11115/11101 等映射成 Anthropic 标准错误类型，429/529 让 Claude Code 自己退避重试 |
 
 ## 安装
@@ -34,15 +60,24 @@ claude               # 原来的配置（例如火山方舟）完全不动
 ```bash
 git clone https://github.com/chengdh/claude-code-workbuddy
 cd claude-code-workbuddy
-./install.sh              # 装到 ~/.local，并注册 systemd 用户服务
+./install.sh              # 装到 ~/.local + systemd 用户服务 + 集成进 claude
 ```
+
+`install.sh` 会：
+
+1. 安装 `wbctl`、`claude-wb` 和代理本体；
+2. 备份 `~/.claude/settings.json`；
+3. 把原来的 `ANTHROPIC_BASE_URL` / token 收进 `upstream.json`，把 `ANTHROPIC_BASE_URL` 指向本地代理；
+4. 往 `modelPicker` 追加 `wb/` 模型；
+5. 注册并 `enable --now` systemd 用户服务。
 
 选项：
 
 ```bash
-./install.sh --no-service # 只装文件，不碰 systemd
-./install.sh --start      # 装完立刻启动
-PREFIX=/usr sudo ./install.sh   # 系统级安装
+./install.sh --no-service    # 只装文件，不碰 systemd
+./install.sh --start         # 装完立刻启动
+./install.sh --profile-only  # 不碰 ~/.claude，只生成独立 profile（老的 claude-wb 用法）
+PREFIX=/usr sudo ./install.sh  # 系统级安装
 ```
 
 ### 方式二：Arch Linux 包
@@ -50,7 +85,7 @@ PREFIX=/usr sudo ./install.sh   # 系统级安装
 ```bash
 cd claude-code-workbuddy
 makepkg -si
-sudo systemctl --user enable --now wb-bridge   # 或用 wbctl service enable
+wbctl integrate
 ```
 
 依赖：`python >= 3.9`、`claude`（claude-code）。仅用标准库，不需要 pip 包。
@@ -70,25 +105,26 @@ wbctl login
 ## 使用
 
 ```bash
-claude-wb                         # 交互模式
-claude-wb -p "只回复 ok"           # 单次
-claude-wb --model glm-5.3         # 换 WorkBuddy 模型
+claude                      # 默认模型 = 你原来的默认（方舟），/model 切 WorkBuddy
+claude --model wb/glm-5.3   # 直接指定 WorkBuddy 模型
+claude --model glm-5.3      # 同名模型 → 走原来的方舟
 ```
 
-`claude-wb` 等价于 `claude --settings ~/.config/claude-code-workbuddy/settings.json`，
-所以**不会覆盖**你原有的 `~/.claude/settings.json`。
+`claude-wb` 仍然可用：集成安装后它等价于 `claude`；`--profile-only` 安装后它走独立 profile。
 
 ## 服务管理
 
 ```bash
-wbctl status          # 凭据、服务、代理健康度
+wbctl status          # 凭据、服务、代理、集成状态
 wbctl start|stop|restart
 wbctl service install # 生成 systemd 用户单元
 wbctl service enable  # 开机自启
 wbctl service disable
+wbctl integrate       # 重写 ~/.claude/settings.json（幂等，arkcli 覆盖后重跑即可）
+wbctl deintegrate     # 还原原来的 base URL / token / 模型列表
 wbctl doctor          # 一键排障
-wbctl models          # 支持的模型与窗口
-wbctl settings        # 重新生成 Claude Code 配置
+wbctl models          # /model 里的模型 + 全部可翻译模型
+wbctl models --probe  # 逐个发小请求验证账号可用性
 wbctl logout
 ```
 
@@ -99,22 +135,34 @@ wbctl logout
 | 环境变量 | 默认 | 作用 |
 | --- | --- | --- |
 | `WORKBUDDY_BRIDGE_PORT` | `4318` | 本地监听端口 |
-| `WORKBUDDY_DEFAULT_MODEL` | `deepseek-v4-flash` | 未知模型名的兜底模型 |
-| `WORKBUDDY_MODEL` | 空 | 强制所有请求使用该模型 |
+| `WORKBUDDY_DEFAULT_MODEL` | `deepseek-v4-flash` | `wb/` 未知模型名的兜底 |
+| `WORKBUDDY_MODEL` | 空 | 强制所有 WorkBuddy 请求使用该模型 |
 | `WORKBUDDY_REASONING_EFFORT` | 空 | 覆盖 `low/medium/high/xhigh/max` |
 | `WORKBUDDY_DEVICE_TOKEN` | 空 | 透传 TuringShield 设备 token（一般不需要） |
 | `WORKBUDDY_CONFIG_DIR` | `~/.config/claude-code-workbuddy` | 配置/凭据目录 |
 | `WORKBUDDY_NO_SANITIZE` | 空 | `1` 关闭指纹清洗（排障用） |
 
+文件：
+
+| 路径 | 内容 |
+| --- | --- |
+| `workbuddy-bridge-auth.json` | WorkBuddy 登录凭据 |
+| `upstream.json` | 原后端的 base URL + token（透传用），600 |
+| `claude-integration.json` | 集成前的原始配置快照，`deintegrate` 用来还原 |
+
 ## 排障
+
+**`/model` 里看不到 WorkBuddy 模型** — 配置被别的工具覆盖了：`wbctl integrate`（幂等），然后重启 `claude`。
 
 **`wbctl status` 说 bridge unreachable** — 服务没起：`wbctl service enable` 或 `wbctl start`。
 
 **`not_logged_in`** — `wbctl login`。
 
+**方舟模型报 401/404** — `upstream.json` 里的 token 过期或被换掉；`wbctl deintegrate` 恢复原配置后重新 `wbctl integrate`。
+
 **`channel_refused` / `11128`** — 请求里仍有未清洗的客户端指纹；先 `wbctl doctor`，再考虑 `WORKBUDDY_NO_SANITIZE=0`（默认就是开）。
 
-**`model_blocked` / `11102`** — 该账号没有这个模型；`wbctl models` 里挑一个，或让它走默认。
+**`model_blocked` / `11102`** — 该账号没有这个模型；`wbctl models --probe` 看哪些可用。
 
 **`session_dead` / `12153`** — 登录态失效：`wbctl login` 重新登录。
 
@@ -123,14 +171,14 @@ wbctl logout
 ## 安全说明
 
 - 代理只监听 `127.0.0.1`，不对外暴露。
-- 凭据文件权限 `0600`，只存在本机；仓库里不含任何凭据。
+- 凭据和上游 token 存在本机（600），仓库里不含任何凭据。
 - 不收集遥测；日志只写 stderr（systemd 下进 journal）。
 - 这是把**你自己的 WorkBuddy 账号**接到**你自己的 Claude Code**，计费、限流都按该账号的规则走。
 
 ## 卸载
 
 ```bash
-./uninstall.sh           # 保留凭据
+./uninstall.sh           # 先 deintegrate 还原 ~/.claude，再删文件，保留凭据
 ./uninstall.sh --purge   # 连凭据一起删
 ```
 

@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Install the Claude Code x WorkBuddy bridge into the current user's prefix.
 #
-#   ./install.sh                 # ~/.local + systemd user service + claude-wb
-#   PREFIX=/usr ./install.sh     # system prefix (run with sudo)
+#   ./install.sh                 # ~/.local + systemd user service + integrate
+#   ./install.sh --profile-only  # only write a standalone profile (claude-wb),
+#                                # leave ~/.claude/settings.json untouched
 #   ./install.sh --no-service    # files only, no systemd unit
 #   ./install.sh --start         # also start the service right away
+#   PREFIX=/usr ./install.sh     # system prefix (run with sudo)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,13 +15,15 @@ BINDIR="$PREFIX/bin"
 LIBDIR="$PREFIX/lib/claude-code-workbuddy"
 
 SERVICE_MODE=install
+MODE=integrate
 START=0
 for arg in "$@"; do
   case "$arg" in
     --no-service) SERVICE_MODE=skip ;;
+    --profile-only) MODE=profile ;;
     --start) START=1 ;;
     -h|--help)
-      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) echo "install.sh: unknown option $arg" >&2; exit 2 ;;
   esac
@@ -39,14 +43,21 @@ install -m 0755 "$ROOT/src/wb_bridge.py" "$LIBDIR/wb_bridge.py"
 install -m 0755 "$ROOT/src/wbctl.py"    "$BINDIR/wbctl"
 install -m 0755 "$ROOT/bin/claude-wb"   "$BINDIR/claude-wb"
 
-echo "==> writing Claude Code profile"
-"$BINDIR/wbctl" settings
+if [ "$MODE" = "integrate" ]; then
+  echo "==> wiring Claude Code through the bridge"
+  "$BINDIR/wbctl" integrate
+else
+  echo "==> writing standalone Claude Code profile"
+  "$BINDIR/wbctl" settings
+fi
 
 if [ "$SERVICE_MODE" = "install" ]; then
   if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
     echo "==> installing systemd user service"
     "$BINDIR/wbctl" service install
     "$BINDIR/wbctl" service enable
+    # enable --now does not reload an already-running unit, so pick up new code.
+    "$BINDIR/wbctl" restart >/dev/null 2>&1 || true
   else
     echo "==> systemd user instance not available; start manually with: wbctl start"
   fi
@@ -63,13 +74,27 @@ case ":$PATH:" in
      echo "      export PATH=\"$BINDIR:\$PATH\"" ;;
 esac
 
-cat <<EOF
+if [ "$MODE" = "integrate" ]; then
+  cat <<EOF
+
+Installed and integrated. Next steps:
+
+  wbctl login          # sign in to WorkBuddy in a browser
+  claude               # /model now lists WorkBuddy and your previous models
+  wbctl status         # credential, service, bridge and integration state
+  wbctl deintegrate    # undo the ~/.claude/settings.json changes
+
+Your previous settings file was backed up next to it.
+EOF
+else
+  cat <<EOF
 
 Installed. Next steps:
 
   wbctl login          # sign in to WorkBuddy in a browser
-  claude-wb            # run Claude Code through the bridge
+  claude-wb            # run Claude Code through the standalone profile
   wbctl status         # credential, service and bridge health
 
 Plain 'claude' is left untouched.
 EOF
+fi

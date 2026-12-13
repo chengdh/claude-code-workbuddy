@@ -1,6 +1,6 @@
 # Maintainer: rabbit <542340109@qq.com>
 pkgname=claude-code-workbuddy
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Run Claude Code against WorkBuddy AI through a local Anthropic/OpenAI bridge"
 arch=('any')

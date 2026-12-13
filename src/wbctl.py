@@ -8,7 +8,10 @@ Subcommands:
   serve            run the bridge in the foreground (systemd uses this)
   start|stop|restart
   service install|remove|enable|disable
-  settings         write the Claude Code settings profile used by `claude-wb`
+  integrate        point ~/.claude/settings.json at the bridge and add WorkBuddy
+                   models to the /model picker (keeps the existing upstream)
+  deintegrate      undo integrate: restore the original base URL, token and picker
+  settings         write a standalone Claude Code profile (opt-in, for claude-wb)
   models           list the WorkBuddy models this bridge knows about
   doctor           diagnose a broken setup
   version
@@ -21,15 +24,32 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 UNIT_NAME = "wb-bridge.service"
 BASE = "https://www.workbuddy.cn"
 UA = "CLI/2.63.2 CodeBuddy/2.63.2"
 DEFAULT_MODEL = os.environ.get("WORKBUDDY_DEFAULT_MODEL") or "deepseek-v4-flash"
+
+# Models offered in Claude Code's /model picker. The wb/ prefix is what the
+# bridge uses to route a request to WorkBuddy instead of the Anthropic upstream.
+# behavesAs maps an id Claude Code does not know onto a built-in one so the
+# context window / pricing / effort UI behaves sensibly.
+CURATED_MODELS = (
+    ("deepseek-v4-flash",     "WorkBuddy · DeepSeek V4 Flash",  "fast, cheap, 1M window",  "claude-sonnet-4-5"),
+    ("deepseek-v4.1-flash",   "WorkBuddy · DeepSeek V4.1 Flash", "newer flash, 1M window",  "claude-sonnet-4-5"),
+    ("deepseek-v4-pro",       "WorkBuddy · DeepSeek V4 Pro",    "strong reasoning",        "claude-opus-4-6"),
+    ("glm-5.3",               "WorkBuddy · GLM-5.3",            "1M window, long context", "claude-opus-4-6"),
+    ("glm-5.2",               "WorkBuddy · GLM-5.2",            "1M window, general",      "claude-opus-4-6"),
+    ("kimi-k2.7",             "WorkBuddy · Kimi K2.7",          "256k window",             "claude-opus-4-6"),
+    ("kimi-k2.8-preview",     "WorkBuddy · Kimi K2.8 Preview",  "1M window",               "claude-opus-4-6"),
+    ("minimax-m3",            "WorkBuddy · MiniMax M3",         "512k window",             "claude-opus-4-6"),
+)
+WB_PREFIX = "wb/"
 
 
 # --- paths ---------------------------------------------------------------------
@@ -47,6 +67,37 @@ def auth_path():
 
 def settings_path():
     return os.path.join(config_dir(), "settings.json")
+
+
+def upstream_path():
+    return os.path.join(config_dir(), "upstream.json")
+
+
+def state_path():
+    return os.path.join(config_dir(), "claude-integration.json")
+
+
+def claude_settings_path():
+    base = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    return os.path.expanduser(os.path.join(base, "settings.json"))
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+
+def write_json(path, data, mode=0o600):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = path + ".new"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
 
 
 def locate_bridge():
@@ -297,6 +348,10 @@ def cmd_status(args):
     service = "unknown"
     if systemd_usable():
         service = systemctl("is-active", UNIT_NAME).stdout.strip() or "inactive"
+    global_settings = read_json(claude_settings_path()) or {}
+    g_env = global_settings.get("env") or {}
+    integrated = (g_env.get("ANTHROPIC_BASE_URL") or "").rstrip("/") == bridge_url()
+    upstream = read_json(upstream_path()) or {}
     info = {
         "version": VERSION,
         "auth_file": auth_path(),
@@ -305,8 +360,11 @@ def cmd_status(args):
         "nickname": (cred or {}).get("nickname"),
         "service": service,
         "bridge": health,
-        "settings": settings_path(),
-        "settings_exists": os.path.isfile(settings_path()),
+        "integrated": integrated,
+        "claude_settings": claude_settings_path(),
+        "upstream": upstream.get("base_url"),
+        "profile": settings_path(),
+        "profile_exists": os.path.isfile(settings_path()),
         "claude": shutil.which("claude"),
     }
     if args.json:
@@ -315,8 +373,8 @@ def cmd_status(args):
     print("wbctl %s" % VERSION)
     print("  service      : %s" % service)
     if health:
-        print("  bridge       : %s %s (model %s)" % (bridge_url(), "up" if health.get("ok") else "down",
-                                                     health.get("model")))
+        print("  bridge       : %s %s (default %s)" % (bridge_url(), "up" if health.get("ok") else "down",
+                                                       health.get("model")))
     else:
         print("  bridge       : %s unreachable" % bridge_url())
     if cred:
@@ -328,7 +386,11 @@ def cmd_status(args):
         print("  account      : %s%s" % (cred.get("nickname") or cred.get("uid") or "signed in", left))
     else:
         print("  account      : not signed in -- run `wbctl login`")
-    print("  settings     : %s%s" % (settings_path(), "" if os.path.isfile(settings_path()) else " (missing)"))
+    print("  integrated   : %s" % ("yes -- /model lists both backends"
+                                   if integrated else "no -- run `wbctl integrate`"))
+    if upstream:
+        print("  upstream     : %s" % upstream.get("base_url"))
+    print("  claude conf  : %s" % claude_settings_path())
     print("  claude       : %s" % (shutil.which("claude") or "not found"))
     return 0
 
@@ -398,6 +460,159 @@ def cmd_service(args):
     return 2
 
 
+def detect_upstream(settings):
+    env = settings.get("env") or {}
+    base = (env.get("ANTHROPIC_BASE_URL") or "").strip()
+    token = (env.get("ANTHROPIC_AUTH_TOKEN") or env.get("ANTHROPIC_API_KEY") or "").strip()
+    if not base or base.rstrip("/") == bridge_url():
+        return None
+    return {"base_url": base, "auth_token": token, "auth_scheme": "bearer", "timeout": 3600}
+
+
+def picker_rows():
+    return [{"model": WB_PREFIX + mid, "label": label, "description": desc,
+             "behavesAs": behaves}
+            for mid, label, desc, behaves in CURATED_MODELS]
+
+
+def cmd_integrate(args):
+    """Make the user's one Claude Code profile serve both backends."""
+    path = claude_settings_path()
+    settings = read_json(path) or {}
+    state = read_json(state_path())
+
+    if not state:
+        env = settings.get("env") or {}
+        backup = None
+        if os.path.isfile(path):
+            backup = "%s.wb-backup-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
+            shutil.copy2(path, backup)
+        state = {
+            "settings_path": path,
+            "backup": backup,
+            "env": {k: env[k] for k in ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
+                                        "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+                                        "ANTHROPIC_SMALL_FAST_MODEL") if k in env},
+            "model": settings.get("model"),
+            "had_model_picker": "modelPicker" in settings,
+        }
+        write_json(state_path(), state)
+        if backup:
+            print("backed up %s -> %s" % (path, backup))
+
+    upstream = read_json(upstream_path())
+    detected = detect_upstream(settings)
+    if detected:
+        upstream = dict(upstream or {})
+        upstream.update(detected)
+        write_json(upstream_path(), upstream)
+        print("upstream   : %s" % upstream["base_url"])
+    elif upstream:
+        print("upstream   : %s" % upstream.get("base_url"))
+    else:
+        print("upstream   : none (every model is served by WorkBuddy)")
+
+    env = settings.get("env")
+    if not isinstance(env, dict):
+        env = {}
+        settings["env"] = env
+    env["ANTHROPIC_BASE_URL"] = bridge_url()
+    env["ANTHROPIC_AUTH_TOKEN"] = "workbuddy-bridge"
+    env.pop("ANTHROPIC_API_KEY", None)
+    effective = env.pop("ANTHROPIC_MODEL", None)
+    if effective:
+        settings["model"] = effective
+        print("default    : %s (was ANTHROPIC_MODEL)" % effective)
+
+    picker = settings.get("modelPicker")
+    options = []
+    if isinstance(picker, dict) and isinstance(picker.get("options"), list):
+        options = [row for row in picker["options"]
+                   if not (isinstance(row, dict)
+                           and str(row.get("model", "")).startswith(WB_PREFIX))]
+    options.extend(picker_rows())
+    settings["modelPicker"] = {"options": options}
+    if isinstance(picker, dict) and "replaceBuiltInOptions" in picker:
+        settings["modelPicker"]["replaceBuiltInOptions"] = bool(picker["replaceBuiltInOptions"])
+
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
+    write_json(path, settings, mode)
+    print("settings   : %s" % path)
+    print("added      : %d WorkBuddy rows (%s<model>) to /model" % (len(CURATED_MODELS), WB_PREFIX))
+
+    # The standalone profile would shadow the integrated settings via
+    # `claude-wb --settings`; keep a copy and get it out of the way.
+    profile = settings_path()
+    if os.path.isfile(profile):
+        shutil.move(profile, profile + ".profile.bak")
+        print("profile    : moved %s out of the way" % profile)
+
+    print("\nRestart any running `claude` session, then use /model to switch"
+          "\nbetween WorkBuddy and the existing upstream.")
+    return 0
+
+
+def cmd_deintegrate(args):
+    path = claude_settings_path()
+    settings = read_json(path) or {}
+    state = read_json(state_path()) or {}
+    saved = state.get("env") or {}
+
+    env = settings.get("env")
+    if not isinstance(env, dict):
+        env = {}
+        settings["env"] = env
+
+    if saved.get("ANTHROPIC_BASE_URL"):
+        env["ANTHROPIC_BASE_URL"] = saved["ANTHROPIC_BASE_URL"]
+    elif (env.get("ANTHROPIC_BASE_URL") or "").rstrip("/") == bridge_url():
+        env.pop("ANTHROPIC_BASE_URL", None)
+    for key in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"):
+        if key in saved:
+            env[key] = saved[key]
+        elif env.get(key) == "workbuddy-bridge":
+            env.pop(key, None)
+    for key in ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL"):
+        if key in saved:
+            env[key] = saved[key]
+
+    if "model" in state:
+        if state["model"] is None:
+            settings.pop("model", None)
+        else:
+            settings["model"] = state["model"]
+
+    picker = settings.get("modelPicker")
+    if isinstance(picker, dict) and isinstance(picker.get("options"), list):
+        options = [row for row in picker["options"]
+                   if not (isinstance(row, dict)
+                           and str(row.get("model", "")).startswith(WB_PREFIX))]
+        if options:
+            settings["modelPicker"] = {"options": options}
+            if "replaceBuiltInOptions" in picker:
+                settings["modelPicker"]["replaceBuiltInOptions"] = picker["replaceBuiltInOptions"]
+        elif not state.get("had_model_picker"):
+            settings.pop("modelPicker", None)
+
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
+    write_json(path, settings, mode)
+
+    for leftover in (upstream_path(), state_path()):
+        try:
+            os.unlink(leftover)
+        except FileNotFoundError:
+            pass
+    profile = settings_path()
+    if os.path.isfile(profile + ".profile.bak"):
+        shutil.move(profile + ".profile.bak", profile)
+
+    print("restored %s" % path)
+    if saved.get("ANTHROPIC_BASE_URL"):
+        print("base url   : %s" % saved["ANTHROPIC_BASE_URL"])
+    print("removed WorkBuddy rows from /model")
+    return 0
+
+
 def claude_model_settings(model):
     bridge = load_bridge()
     meta = bridge.MODEL_TABLE.get(model) or {}
@@ -434,13 +649,37 @@ def cmd_settings(args):
     return 0
 
 
+def probe_model(mid, timeout=120):
+    body = json.dumps({"model": WB_PREFIX + mid, "max_tokens": 8, "stream": False,
+                       "messages": [{"role": "user", "content": "hi"}]}).encode()
+    req = urllib.request.Request(bridge_url() + "/v1/messages", data=body,
+                                 headers={"content-type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            r.read()
+        return True, ""
+    except urllib.error.HTTPError as e:
+        detail = e.read(600).decode("utf-8", "replace")
+        return False, "HTTP %d %s" % (e.code, detail)
+    except Exception as e:  # noqa: BLE001
+        return False, repr(e)
+
+
 def cmd_models(args):
-    bridge = load_bridge()
-    rows = sorted(bridge.MODEL_TABLE.items())
-    print("%-22s %10s %10s" % ("model", "window", "max_tokens"))
-    for name, meta in rows:
-        print("%-22s %10s %10s" % (name, meta.get("ctx"), meta.get("max")))
-    print("\ndefault: %s (override with --model or WORKBUDDY_DEFAULT_MODEL)" % DEFAULT_MODEL)
+    if args.probe:
+        print("probing %d models through %s ...\n" % (len(CURATED_MODELS), bridge_url()))
+    for mid, label, desc, _ in CURATED_MODELS:
+        if args.probe:
+            ok, detail = probe_model(mid)
+            print("%s %-22s %s" % ("PASS" if ok else "FAIL", mid, "" if ok else detail))
+        else:
+            print("%s%s  -- %s" % (WB_PREFIX, mid, desc))
+    if not args.probe:
+        bridge = load_bridge()
+        print("\nall models this bridge knows how to translate:")
+        for name, meta in sorted(bridge.MODEL_TABLE.items()):
+            print("  %-22s window %-9s max_tokens %s" % (name, meta.get("ctx"), meta.get("max")))
+        print("\ndefault: %s (override with --model or WORKBUDDY_DEFAULT_MODEL)" % DEFAULT_MODEL)
     return 0
 
 
@@ -466,7 +705,20 @@ def cmd_doctor(args):
     except Exception:  # noqa: BLE001
         pass
     line(health is not None, "bridge reachable", bridge_url())
-    line(os.path.isfile(settings_path()), "claude settings", settings_path())
+    gsettings = read_json(claude_settings_path()) or {}
+    genv = gsettings.get("env") or {}
+    base = (genv.get("ANTHROPIC_BASE_URL") or "").rstrip("/")
+    line(base == bridge_url(), "claude integrated",
+         claude_settings_path() if base == bridge_url() else "run `wbctl integrate`")
+    rows = ((gsettings.get("modelPicker") or {}).get("options") or [])
+    wb_rows = [r for r in rows if isinstance(r, dict)
+               and str(r.get("model", "")).startswith(WB_PREFIX)]
+    line(len(wb_rows) > 0, "workbuddy in /model", "%d rows" % len(wb_rows))
+    upstream = read_json(upstream_path()) or {}
+    if upstream.get("base_url"):
+        line(True, "upstream configured", upstream["base_url"])
+    if os.path.isfile(settings_path()):
+        line(False, "standalone profile", "%s shadows integrate -- remove it" % settings_path())
     if systemd_usable():
         enabled = systemctl("is-enabled", UNIT_NAME).stdout.strip()
         line(enabled in ("enabled", "enabled-runtime"), "service enabled", enabled or "disabled")
@@ -505,11 +757,19 @@ def build_parser():
     sp.add_argument("action", choices=("install", "remove", "enable", "disable"))
     sp.set_defaults(func=cmd_service)
 
-    sp = sub.add_parser("settings", help="write the Claude Code settings profile")
+    sp = sub.add_parser("settings", help="write a standalone Claude Code profile")
     sp.add_argument("--model", help="WorkBuddy model id (default %s)" % DEFAULT_MODEL)
     sp.set_defaults(func=cmd_settings)
 
+    sp = sub.add_parser("integrate",
+                        help="route ~/.claude/settings.json through the bridge")
+    sp.set_defaults(func=cmd_integrate)
+
+    sp = sub.add_parser("deintegrate", help="undo integrate and restore the original config")
+    sp.set_defaults(func=cmd_deintegrate)
+
     sp = sub.add_parser("models", help="list known models")
+    sp.add_argument("--probe", action="store_true", help="send a tiny request through each curated model")
     sp.set_defaults(func=cmd_models)
 
     sp = sub.add_parser("doctor", help="diagnose a broken setup")

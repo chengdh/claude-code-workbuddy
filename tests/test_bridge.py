@@ -113,6 +113,20 @@ check("image passthrough", oa["messages"][1]["content"][1],
 
 check("token estimate", b.estimate_tokens([{"role": "user", "content": "x" * 30}]), 10)
 
+# --- routing --------------------------------------------------------------------
+check("wb request", b.is_workbuddy({"model": "wb/glm-5.3"}), True)
+check("plain request", b.is_workbuddy({"model": "glm-5.3"}), False)
+check("missing model", b.is_workbuddy({}), False)
+check("strip prefix", b.strip_prefix({"model": "wb/glm-5.3"})["model"], "glm-5.3")
+check("upstream url", b.upstream_url({"base_url": "https://ark.example/api/plan"}, "/v1/messages"),
+      "https://ark.example/api/plan/v1/messages")
+check("upstream url keeps /v1", b.upstream_url({"base_url": "https://x/api/v1"}, "/v1/messages"),
+      "https://x/api/v1/messages")
+_before = b.UPSTREAM_FILE
+b.UPSTREAM_FILE = "/tmp/opencode/does-not-exist.json"
+check("no upstream file", b.load_upstream(), None)
+b.UPSTREAM_FILE = _before
+
 print()
 if failures:
     print("%d failure(s): %s" % (len(failures), ", ".join(failures)))

@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Anthropic Messages <-> WorkBuddy CN (OpenAI chat completions) bridge.
+"""Anthropic Messages router: WorkBuddy CN + a pass-through Anthropic upstream.
 
-Claude Code speaks the Anthropic Messages API (POST /v1/messages). WorkBuddy's
-gateway only speaks OpenAI chat completions (POST /v2/chat/completions) and
-requires streaming. This process translates both ways:
+Claude Code speaks the Anthropic Messages API (POST /v1/messages), but it has a
+single base URL per session. To make several backends selectable from /model,
+this process sits in front of both and picks one per request:
+
+  model "wb/<id>"  --translate--> WorkBuddy  /v2/chat/completions  (OpenAI)
+  any other model  --pass through--> configured Anthropic upstream (e.g. Ark)
+
+WorkBuddy's gateway only speaks OpenAI chat completions and requires streaming,
+so the wb/ path translates both ways:
 
   claude  --/v1/messages-->  bridge  --/v2/chat/completions-->  WorkBuddy
 
@@ -17,8 +23,9 @@ plugin that already talks to this gateway):
   errors.ts     upstream error classification -> Anthropic error types
   models.ts     CN model table, context window and max_tokens caps
 
-Credential: ~/.config/claude-code-workbuddy/workbuddy-bridge-auth.json
-written by the plugin's browser login (refreshed in place when it expires).
+Files in ~/.config/claude-code-workbuddy/:
+  workbuddy-bridge-auth.json  WorkBuddy credential (browser login)
+  upstream.json               optional Anthropic upstream base URL + token
 """
 import json
 import os
@@ -32,16 +39,23 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = "https://www.workbuddy.cn"
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 # Everything this bridge owns (credential, settings) lives under one directory.
 CONFIG_DIR = os.path.expanduser(
     os.environ.get("WORKBUDDY_CONFIG_DIR")
     or os.path.join(os.environ.get("XDG_CONFIG_HOME") or "~/.config",
                     "claude-code-workbuddy"))
 STORE = os.path.join(CONFIG_DIR, "workbuddy-bridge-auth.json")
+UPSTREAM_FILE = os.path.join(CONFIG_DIR, "upstream.json")
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("WORKBUDDY_BRIDGE_PORT", "4318"))
 UA = "CLI/2.63.2 CodeBuddy/2.63.2"
+
+# Models listed by the /model picker that belong to WorkBuddy carry this prefix.
+# Everything else is forwarded untouched to the Anthropic upstream, so a model
+# id can never be ambiguous when both providers ship the same name (deepseek,
+# glm, kimi all overlap).
+WB_PREFIX = "wb/"
 
 # --- model table (WorkBuddy CN) -------------------------------------------------
 # Mirrors models.ts BUNDLED_CN_MODELS: context window, per-request max_tokens and
@@ -139,6 +153,44 @@ def effort_for(body, mid):
     want_idx = EFFORT_ORDER.index(want)
     return min(supported,
                key=lambda e: (abs(EFFORT_ORDER.index(e) - want_idx), -EFFORT_ORDER.index(e)))
+
+
+# --- routing -------------------------------------------------------------------
+
+def request_model(body):
+    name = body.get("model")
+    return name if isinstance(name, str) else ""
+
+
+def is_workbuddy(body):
+    return request_model(body).startswith(WB_PREFIX)
+
+
+def strip_prefix(body):
+    out = dict(body)
+    out["model"] = request_model(body)[len(WB_PREFIX):]
+    return out
+
+
+def load_upstream():
+    """Optional Anthropic-compatible upstream used for non-wb/ models."""
+    try:
+        with open(UPSTREAM_FILE) as f:
+            data = json.load(f)
+        base = (data.get("base_url") or "").strip()
+        if not base:
+            return None
+        data["base_url"] = base
+        return data
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+
+def upstream_url(up, suffix):
+    base = up["base_url"].rstrip("/")
+    if base.endswith("/v1"):
+        base = base[: -len("/v1")]
+    return base + suffix
 
 
 # --- credential ----------------------------------------------------------------
@@ -888,6 +940,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if urllib.parse.urlsplit(self.path).path.rstrip("/") in ("", "/health"):
             cred = load_cred()
+            upstream = load_upstream()
             body = json.dumps({
                 "ok": True,
                 "version": VERSION,
@@ -895,6 +948,8 @@ class Handler(BaseHTTPRequestHandler):
                 "model": MODEL_OVERRIDE or DEFAULT_MODEL,
                 "authenticated": bool(cred),
                 "expires_at_ms": (cred or {}).get("expiresAtMs") or None,
+                "upstream": (upstream or {}).get("base_url"),
+                "prefix": WB_PREFIX,
                 "config_dir": CONFIG_DIR,
             }).encode()
             self.send_response(200)
@@ -906,15 +961,22 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+        parts = urllib.parse.urlsplit(self.path)
+        path = parts.path.rstrip("/")
         if path.endswith("/count_tokens"):
-            self.handle_count_tokens()
+            self.handle_count_tokens(parts.query)
             return
         if not path.endswith("/v1/messages") and not path.endswith("/messages"):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
+        upstream = load_upstream()
+        if not is_workbuddy(body) and upstream:
+            self.proxy_anthropic(upstream, body, parts.query)
+            return
+        if is_workbuddy(body):
+            body = strip_prefix(body)
         oa = to_openai(body)
         cred = load_cred()
         if not cred:
@@ -987,13 +1049,103 @@ class Handler(BaseHTTPRequestHandler):
             sys.stderr.write("[bridge] client disconnected\n")
         self.close_connection = True
 
-    def handle_count_tokens(self):
+    def handle_count_tokens(self, query=""):
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length) or b"{}")
+        upstream = load_upstream()
+        if not is_workbuddy(body) and upstream:
+            self.proxy_count_tokens(upstream, body, query)
+            return
+        if is_workbuddy(body):
+            body = strip_prefix(body)
         tokens = estimate_tokens(convert_messages(body))
         payload = json.dumps({"input_tokens": tokens}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    # --- pass-through upstream (Ark and any Anthropic-compatible endpoint) ---
+
+    def forward_headers(self, up):
+        h = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json",
+            "anthropic-version": self.headers.get("anthropic-version") or "2023-06-01",
+            "User-Agent": self.headers.get("user-agent") or UA,
+        }
+        beta = self.headers.get("anthropic-beta")
+        if beta:
+            h["anthropic-beta"] = beta
+        token = up.get("auth_token") or ""
+        if token:
+            if (up.get("auth_scheme") or "").lower() == "x-api-key":
+                h["x-api-key"] = token
+            else:
+                h["Authorization"] = "Bearer " + token
+        for key, value in (up.get("headers") or {}).items():
+            if isinstance(key, str) and isinstance(value, str):
+                h[key] = value
+        return h
+
+    def proxy_anthropic(self, up, body, query):
+        target = upstream_url(up, "/v1/messages") + (("?" + query) if query else "")
+        req = urllib.request.Request(target, data=json.dumps(body).encode(),
+                                     headers=self.forward_headers(up), method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=float(up.get("timeout") or 3600))
+        except urllib.error.HTTPError as e:
+            detail = e.read()
+            self.send_response(e.code)
+            self.send_header("Content-Type", e.headers.get("Content-Type") or "application/json")
+            self.send_header("Content-Length", str(len(detail)))
+            self.end_headers()
+            self.wfile.write(detail)
+            self.close_connection = True
+            return
+        except Exception as e:  # noqa: BLE001
+            self.err("server", "upstream %s: %r" % (target, e), 502)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", resp.headers.get("Content-Type") or "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            sys.stderr.write("[bridge] client disconnected (upstream passthrough)\n")
+        finally:
+            try:
+                resp.close()
+            except OSError:
+                pass
+        self.close_connection = True
+
+    def proxy_count_tokens(self, up, body, query):
+        target = upstream_url(up, "/v1/messages/count_tokens") + (("?" + query) if query else "")
+        req = urllib.request.Request(target, data=json.dumps(body).encode(),
+                                     headers=self.forward_headers(up), method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=60)
+            payload = resp.read()
+            status = 200
+            ctype = resp.headers.get("Content-Type") or "application/json"
+        except urllib.error.HTTPError as e:
+            payload = e.read()
+            status = e.code
+            ctype = e.headers.get("Content-Type") or "application/json"
+        except Exception as e:  # noqa: BLE001
+            self.err("server", "upstream %s: %r" % (target, e), 502)
+            return
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -1019,8 +1171,13 @@ class Handler(BaseHTTPRequestHandler):
 
 def main(argv=None):
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
-    sys.stderr.write("[bridge] v%s listening on http://%s:%d -> %s (model=%s)\n"
-                     % (VERSION, HOST, PORT, BASE, MODEL_OVERRIDE or DEFAULT_MODEL))
+    upstream = load_upstream()
+    sys.stderr.write("[bridge] v%s listening on http://%s:%d\n"
+                     "[bridge]   %s* -> %s (default %s)\n"
+                     "[bridge]   *      -> %s\n"
+                     % (VERSION, HOST, PORT, WB_PREFIX, BASE,
+                        MODEL_OVERRIDE or DEFAULT_MODEL,
+                        (upstream or {}).get("base_url") or "(no upstream: everything goes to WorkBuddy)"))
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

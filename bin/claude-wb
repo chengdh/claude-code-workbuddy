@@ -4,7 +4,9 @@
 #   claude-wb                 interactive session
 #   claude-wb -p "hello"      one-shot
 #
-# Plain `claude` keeps whatever profile you already had (e.g. Volcano Ark).
+# After `wbctl integrate` (the default install) plain `claude` already has the
+# WorkBuddy models in /model, so this script just forwards there. It keeps
+# working for the --profile-only install, which never touches ~/.claude.
 set -eu
 
 cfg="${WORKBUDDY_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-code-workbuddy}"
@@ -14,9 +16,11 @@ if ! command -v claude >/dev/null 2>&1; then
   echo "claude-wb: 'claude' is not on PATH (install claude-code first)" >&2
   exit 127
 fi
+
 if [ ! -f "$settings" ]; then
-  echo "claude-wb: $settings is missing -- run 'wbctl settings' first" >&2
-  exit 1
+  # Integrated install: the user's own Claude Code profile already routes
+  # through the bridge, so there is nothing extra to pass.
+  exec claude "$@"
 fi
 
 exec claude --settings "$settings" "$@"

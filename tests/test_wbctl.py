@@ -95,6 +95,55 @@ def main():
         res = run(["models"], env)
         check("models exit", res.returncode, 0)
         check("models lists glm-5.3", "glm-5.3" in res.stdout, True)
+
+        # --- integrate / deintegrate -------------------------------------------
+        claude_dir = os.path.join(tmp, "claude")
+        os.makedirs(claude_dir)
+        claude_settings = os.path.join(claude_dir, "settings.json")
+        original = {
+            "env": {"ANTHROPIC_BASE_URL": "https://ark.example.com/api/plan",
+                    "ANTHROPIC_AUTH_TOKEN": "tok-123",
+                    "ANTHROPIC_MODEL": "ark-code-latest",
+                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "1048576"},
+            "model": "deepseek-v4-flash",
+            "modelPicker": {"options": [{"model": "ark-code-latest", "label": "Ark"}]},
+        }
+        with open(claude_settings, "w") as f:
+            json.dump(original, f)
+        ienv = dict(env, CLAUDE_CONFIG_DIR=claude_dir)
+
+        res = run(["integrate"], ienv)
+        check("integrate exit", res.returncode, 0)
+        merged = json.load(open(claude_settings))
+        genv = merged["env"]
+        check("integrate base url", genv["ANTHROPIC_BASE_URL"], "http://127.0.0.1:%s" % port)
+        check("integrate token swapped", genv["ANTHROPIC_AUTH_TOKEN"], "workbuddy-bridge")
+        check("integrate default from env", merged["model"], "ark-code-latest")
+        options = merged["modelPicker"]["options"]
+        wb_rows = [r for r in options if r["model"].startswith("wb/")]
+        check("integrate curated rows", len(wb_rows), 8)
+        check("integrate kept upstream row", options[0]["model"], "ark-code-latest")
+        check("integrate behavesAs", wb_rows[0].get("behavesAs"), "claude-sonnet-4-5")
+
+        upstream = json.load(open(os.path.join(cfg, "upstream.json")))
+        check("integrate upstream url", upstream["base_url"], "https://ark.example.com/api/plan")
+        check("integrate upstream token", upstream["auth_token"], "tok-123")
+
+        res = run(["integrate"], ienv)
+        again = json.load(open(claude_settings))
+        check("integrate idempotent rows",
+              len([r for r in again["modelPicker"]["options"] if r["model"].startswith("wb/")]), 8)
+
+        res = run(["deintegrate"], ienv)
+        check("deintegrate exit", res.returncode, 0)
+        restored = json.load(open(claude_settings))
+        check("deintegrate base url", restored["env"]["ANTHROPIC_BASE_URL"],
+              "https://ark.example.com/api/plan")
+        check("deintegrate token", restored["env"]["ANTHROPIC_AUTH_TOKEN"], "tok-123")
+        check("deintegrate model", restored["model"], "deepseek-v4-flash")
+        check("deintegrate rows", len(restored["modelPicker"]["options"]), 1)
+        check("deintegrate upstream file removed",
+              os.path.exists(os.path.join(cfg, "upstream.json")), False)
     finally:
         if proc:
             proc.terminate()
