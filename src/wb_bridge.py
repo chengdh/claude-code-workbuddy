@@ -39,7 +39,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = "https://www.workbuddy.cn"
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 # Everything this bridge owns (credential, settings) lives under one directory.
 CONFIG_DIR = os.path.expanduser(
     os.environ.get("WORKBUDDY_CONFIG_DIR")
@@ -58,40 +58,53 @@ UA = "CLI/2.63.2 CodeBuddy/2.63.2"
 WB_PREFIX = "wb/"
 
 # --- model table (WorkBuddy CN) -------------------------------------------------
-# Mirrors models.ts BUNDLED_CN_MODELS: context window, per-request max_tokens and
-# the reasoning efforts the backend actually accepts. Unknown model ids (e.g. a
-# Claude name that Claude Code passes through) map to the default below.
+# Mirrors the account's live catalogue (GET /console/enterprises/personal/models):
+# context window, per-request max_tokens and the reasoning efforts the backend
+# actually accepts. Unknown model ids (e.g. a Claude name that Claude Code passes
+# through) map to the default below. Ids the catalogue no longer lists and the
+# account would reject (hy3, hy4-preview, minimax-m2.5, glm-4.x, ...) are left out
+# on purpose: offering them in /model only produces a request-time error.
 EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"]
 ALL_EFFORTS = list(EFFORT_ORDER)
 MODEL_TABLE = {
-    "auto": {"ctx": 168000, "max": 32000, "efforts": ALL_EFFORTS},
-    "hy3": {"ctx": 192000, "max": 64000, "efforts": ["low", "high"]},
-    "hy3-x": {"ctx": 192000, "max": 64000, "efforts": ["low", "high"]},
-    "hy4-preview": {"ctx": 1000000, "max": 64000, "efforts": ["high"]},
-    "hy4-preview-f": {"ctx": 1000000, "max": 64000, "efforts": ["high"]},
+    "auto": {"ctx": 256000, "max": 32000, "efforts": ALL_EFFORTS},
     "default": {"ctx": 200000, "max": 24000, "efforts": []},
-    "glm-5v-turbo": {"ctx": 200000, "max": 64000, "efforts": ALL_EFFORTS},
+    "fast-model": {"ctx": 300000, "max": 48000, "efforts": []},
+    "balanced-model": {"ctx": 300000, "max": 48000, "efforts": []},
+    "deep-model": {"ctx": 300000, "max": 48000, "efforts": []},
+    # Hy4 family: 960k window, one effort level.
+    "hy4std": {"ctx": 960000, "max": 64000, "efforts": ["high"]},
+    "hy4flash": {"ctx": 960000, "max": 64000, "efforts": ["high"]},
+    "hy4flash-free": {"ctx": 960000, "max": 64000, "efforts": ["high"]},
+    # GLM
+    "glm-5.4": {"ctx": 1000000, "max": 32768, "efforts": ["low", "high", "max"]},
     "glm-5.3": {"ctx": 1000000, "max": 64000, "efforts": ["low", "high", "max"]},
-    "glm-5.3-flash": {"ctx": 1000000, "max": 32000, "efforts": ["low", "high", "max"]},
-    "glm-5.2": {"ctx": 1000000, "max": 64000, "efforts": ALL_EFFORTS},
-    "glm-5.1": {"ctx": 200000, "max": 48000, "efforts": ALL_EFFORTS},
-    "glm-5.0": {"ctx": 200000, "max": 48000, "efforts": ALL_EFFORTS},
-    "glm-4.7": {"ctx": 200000, "max": 32000, "efforts": ALL_EFFORTS},
-    "glm-4.6": {"ctx": 200000, "max": 32000, "efforts": []},
-    "glm-4.6v": {"ctx": 64000, "max": 16000, "efforts": []},
+    "glm-5.3-flash": {"ctx": 1000000, "max": 131072, "efforts": ["low", "high", "max"]},
+    "glm-5.2": {"ctx": 1000000, "max": 64000, "efforts": ["high", "xhigh"]},
+    "glm-5.1": {"ctx": 200000, "max": 48000, "efforts": ALL_EFFORTS,
+                "require_effort": True, "default_effort": "high"},
+    "glm-5v-turbo": {"ctx": 200000, "max": 64000, "efforts": ALL_EFFORTS,
+                     "require_effort": True, "default_effort": "high"},
+    # MiniMax
+    "minimax-m4": {"ctx": 1000000, "max": 128000, "efforts": ALL_EFFORTS},
+    "minimax-m3.1-flash": {"ctx": 1000000, "max": 128000, "efforts": ALL_EFFORTS},
     "minimax-m3": {"ctx": 512000, "max": 64000, "efforts": ALL_EFFORTS},
-    "minimax-m2.5": {"ctx": 200000, "max": 64000, "efforts": ALL_EFFORTS},
-    "kimi-k3-1": {"ctx": 1000000, "max": 32000, "efforts": ALL_EFFORTS},
+    # Kimi
+    "kimi-k3.1-pro": {"ctx": 1000000, "max": 32000, "efforts": ["low", "high", "max"]},
+    "kimi-k3-1": {"ctx": 1000000, "max": 32000, "efforts": ["low", "high", "max"]},
     "kimi-k2.8-preview": {"ctx": 1000000, "max": 64000, "efforts": ["low", "high", "max"]},
     "kimi-k2.7": {"ctx": 256000, "max": 32000, "efforts": ALL_EFFORTS},
     "kimi-k2.6": {"ctx": 256000, "max": 32000, "efforts": ALL_EFFORTS},
-    "kimi-k2.5": {"ctx": 164000, "max": 32000, "efforts": ALL_EFFORTS},
-    "kimi-k2-thinking": {"ctx": 256000, "max": 16000, "efforts": ALL_EFFORTS},
-    "deepseek-v4-flash": {"ctx": 1000000, "max": 50000, "efforts": ALL_EFFORTS},
+    "kimi-k2.5": {"ctx": 164000, "max": 32000, "efforts": []},
+    # DeepSeek
+    "deepseek-v4-flash": {"ctx": 1000000, "max": 50000, "efforts": []},
     "deepseek-v4.1-flash": {"ctx": 1000000, "max": 128000, "efforts": ["low", "high", "max"]},
-    "deepseek-v4-pro": {"ctx": 1000000, "max": 128000, "efforts": ALL_EFFORTS},
-    "deepseek-v3-2-volc": {"ctx": 128000, "max": 64000, "efforts": []},
-    "hunyuan-2.0-thinking": {"ctx": 200000, "max": 24000, "efforts": ALL_EFFORTS},
+    "deepseek-v4-pro": {"ctx": 1000000, "max": 128000, "efforts": ["high", "xhigh"]},
+    "deepseek-v3-2-volc": {"ctx": 96000, "max": 32000, "efforts": []},
+    # Others
+    "space-bunny": {"ctx": 1000000, "max": 128000, "efforts": ALL_EFFORTS},
+    "step-5": {"ctx": 1000000, "max": 64000, "efforts": ["low", "medium", "high"]},
+    "mimo-v2.6-pro": {"ctx": 1000000, "max": 128000, "efforts": []},
     "hunyuan-chat": {"ctx": 200000, "max": 8192, "efforts": []},
 }
 # The flash models enter short output loops, so the reference caps their
@@ -126,15 +139,19 @@ def cap_max_tokens(mid, requested):
 
 def effort_for(body, mid):
     """Claude Code's `thinking.budget_tokens` -> the backend's reasoning_effort."""
-    supported = model_meta(mid).get("efforts") or []
+    meta = model_meta(mid)
+    supported = meta.get("efforts") or []
+    thinking = body.get("thinking")
+    wants_thinking = isinstance(thinking, dict) and thinking.get("type") == "enabled"
     if not supported:
         return None
     env = (os.environ.get("WORKBUDDY_REASONING_EFFORT") or "").strip().lower()
     if env:
         return env if env in supported else None
-    thinking = body.get("thinking")
-    if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
-        return None
+    if not wants_thinking:
+        # A few backends reject the request outright (11150) when reasoning_effort
+        # is absent; they need one even when Claude Code is not thinking.
+        return meta.get("default_effort") if meta.get("require_effort") else None
     budget = thinking.get("budget_tokens") or 0
     if not isinstance(budget, (int, float)):
         budget = 0

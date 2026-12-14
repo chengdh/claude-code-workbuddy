@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 import uuid
 
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 UNIT_NAME = "wb-bridge.service"
 BASE = "https://www.workbuddy.cn"
 UA = "CLI/2.63.2 CodeBuddy/2.63.2"
@@ -40,16 +40,46 @@ DEFAULT_MODEL = os.environ.get("WORKBUDDY_DEFAULT_MODEL") or "deepseek-v4-flash"
 # behavesAs maps an id Claude Code does not know onto a built-in one so the
 # context window / pricing / effort UI behaves sensibly.
 CURATED_MODELS = (
-    ("deepseek-v4-flash",     "WorkBuddy · DeepSeek V4 Flash",  "fast, cheap, 1M window",  "claude-sonnet-4-5"),
-    ("deepseek-v4.1-flash",   "WorkBuddy · DeepSeek V4.1 Flash", "newer flash, 1M window",  "claude-sonnet-4-5"),
-    ("deepseek-v4-pro",       "WorkBuddy · DeepSeek V4 Pro",    "strong reasoning",        "claude-opus-4-6"),
-    ("glm-5.3",               "WorkBuddy · GLM-5.3",            "1M window, long context", "claude-opus-4-6"),
-    ("glm-5.2",               "WorkBuddy · GLM-5.2",            "1M window, general",      "claude-opus-4-6"),
-    ("kimi-k2.7",             "WorkBuddy · Kimi K2.7",          "256k window",             "claude-opus-4-6"),
-    ("kimi-k2.8-preview",     "WorkBuddy · Kimi K2.8 Preview",  "1M window",               "claude-opus-4-6"),
-    ("minimax-m3",            "WorkBuddy · MiniMax M3",         "512k window",             "claude-opus-4-6"),
+    # model id,                 /model label,                      description,              behavesAs
+    ("deepseek-v4.1-flash",    "WorkBuddy · DeepSeek V4.1 Flash",  "1M, fast, 默认",          "claude-sonnet-4-5"),
+    ("deepseek-v4-flash",      "WorkBuddy · DeepSeek V4 Flash",    "1M, 最省",                "claude-sonnet-4-5"),
+    ("deepseek-v4-pro",        "WorkBuddy · DeepSeek V4 Pro",      "1M, 强推理",              "claude-opus-4-6"),
+    ("deepseek-v3-2-volc",     "WorkBuddy · DeepSeek V3.2",        "96k",                     "claude-sonnet-4-5"),
+    ("glm-5.4",                "WorkBuddy · GLM-5.4",              "1M, 最新",                "claude-opus-4-6"),
+    ("glm-5.3",                "WorkBuddy · GLM-5.3",              "1M, 长上下文",            "claude-opus-4-6"),
+    ("glm-5.3-flash",          "WorkBuddy · GLM-5.3 Flash",        "1M, 快",                  "claude-sonnet-4-5"),
+    ("glm-5.2",                "WorkBuddy · GLM-5.2",              "1M, 通用",                "claude-opus-4-6"),
+    ("glm-5.1",                "WorkBuddy · GLM-5.1",              "200k",                    "claude-opus-4-6"),
+    ("glm-5v-turbo",           "WorkBuddy · GLM-5V Turbo",         "200k, 视觉",              "claude-opus-4-6"),
+    ("kimi-k3.1-pro",          "WorkBuddy · Kimi K3.1 Pro",        "1M",                      "claude-opus-4-6"),
+    ("kimi-k3-1",              "WorkBuddy · Kimi K3",              "1M",                      "claude-opus-4-6"),
+    ("kimi-k2.8-preview",      "WorkBuddy · Kimi K2.8 Preview",    "1M",                      "claude-opus-4-6"),
+    ("kimi-k2.7",              "WorkBuddy · Kimi K2.7",            "256k",                    "claude-opus-4-6"),
+    ("kimi-k2.6",              "WorkBuddy · Kimi K2.6",            "256k",                    "claude-opus-4-6"),
+    ("kimi-k2.5",              "WorkBuddy · Kimi K2.5",            "164k",                    "claude-sonnet-4-5"),
+    ("minimax-m4",             "WorkBuddy · MiniMax M4",           "1M, 最新",                "claude-opus-4-6"),
+    ("minimax-m3.1-flash",     "WorkBuddy · MiniMax M3.1 Flash",   "1M, 快",                  "claude-sonnet-4-5"),
+    ("minimax-m3",             "WorkBuddy · MiniMax M3",           "512k",                    "claude-opus-4-6"),
+    ("hy4std",                 "WorkBuddy · Hy4 标准版",           "960k",                    "claude-opus-4-6"),
+    ("hy4flash",               "WorkBuddy · Hy4 Flash",            "960k",                    "claude-sonnet-4-5"),
+    ("hy4flash-free",          "WorkBuddy · Hy4 Flash 限免",       "960k, 限免",              "claude-sonnet-4-5"),
+    ("space-bunny",            "WorkBuddy · Space Bunny",          "1M",                      "claude-opus-4-6"),
+    ("step-5",                 "WorkBuddy · Step-5",               "1M",                      "claude-opus-4-6"),
+    ("mimo-v2.6-pro",          "WorkBuddy · MiMo V2.6 Pro",        "1M",                      "claude-opus-4-6"),
+    ("hunyuan-chat",           "WorkBuddy · Hunyuan Chat",         "200k",                    "claude-sonnet-4-5"),
+    ("auto",                   "WorkBuddy · Auto",                 "256k, 自动选",            "claude-sonnet-4-5"),
+    ("fast-model",             "WorkBuddy · 快速",                 "300k",                    "claude-sonnet-4-5"),
+    ("balanced-model",         "WorkBuddy · 均衡",                 "300k",                    "claude-sonnet-4-5"),
+    ("deep-model",             "WorkBuddy · 极致",                 "300k",                    "claude-opus-4-6"),
+    ("default",                "WorkBuddy · Default",              "200k",                    "claude-sonnet-4-5"),
 )
 WB_PREFIX = "wb/"
+
+
+def curated_ids():
+    """Every curated row must be a model the bridge can actually translate."""
+    bridge = load_bridge()
+    return [mid for mid, *_ in CURATED_MODELS if mid in bridge.MODEL_TABLE]
 
 
 # --- paths ---------------------------------------------------------------------
@@ -470,9 +500,10 @@ def detect_upstream(settings):
 
 
 def picker_rows():
+    valid = set(curated_ids())
     return [{"model": WB_PREFIX + mid, "label": label, "description": desc,
              "behavesAs": behaves}
-            for mid, label, desc, behaves in CURATED_MODELS]
+            for mid, label, desc, behaves in CURATED_MODELS if mid in valid]
 
 
 def cmd_integrate(args):
@@ -538,7 +569,7 @@ def cmd_integrate(args):
     mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else 0o600
     write_json(path, settings, mode)
     print("settings   : %s" % path)
-    print("added      : %d WorkBuddy rows (%s<model>) to /model" % (len(CURATED_MODELS), WB_PREFIX))
+    print("added      : %d WorkBuddy rows (%s<model>) to /model" % (len(picker_rows()), WB_PREFIX))
 
     # The standalone profile would shadow the integrated settings via
     # `claude-wb --settings`; keep a copy and get it out of the way.
@@ -666,14 +697,16 @@ def probe_model(mid, timeout=120):
 
 
 def cmd_models(args):
+    rows = [(mid, label, desc) for mid, label, desc, _ in CURATED_MODELS
+            if mid in set(curated_ids())]
     if args.probe:
-        print("probing %d models through %s ...\n" % (len(CURATED_MODELS), bridge_url()))
-    for mid, label, desc, _ in CURATED_MODELS:
+        print("probing %d models through %s ...\n" % (len(rows), bridge_url()))
+    for mid, label, desc in rows:
         if args.probe:
             ok, detail = probe_model(mid)
             print("%s %-22s %s" % ("PASS" if ok else "FAIL", mid, "" if ok else detail))
         else:
-            print("%s%s  -- %s" % (WB_PREFIX, mid, desc))
+            print("%s%-22s %s" % (WB_PREFIX, mid, desc))
     if not args.probe:
         bridge = load_bridge()
         print("\nall models this bridge knows how to translate:")

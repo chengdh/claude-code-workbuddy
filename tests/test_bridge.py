@@ -40,7 +40,7 @@ check("budget 6000", effort(6000), "high")
 check("budget 31999", effort(31999), "max")
 check("thinking disabled", b.effort_for({"thinking": {"type": "disabled"}}, "glm-5.3"), None)
 check("model without efforts", effort(9000, "hunyuan-chat"), None)
-check("narrow effort table", effort(1000, "hy3"), "low")
+check("narrow effort table", effort(1000, "kimi-k3-1"), "low")
 
 # --- native markup repair -------------------------------------------------------
 P = b.PIPE
@@ -90,9 +90,21 @@ oa = b.to_openai({
 })
 check("model mapped", oa["model"], b.DEFAULT_MODEL)
 check("max_tokens capped", oa["max_tokens"], b.FLASH_MAX_TOKENS)
-check("effort forwarded", oa["reasoning_effort"], "high")
 check("fingerprint scrubbed", "x-anthropic-billing-header" in oa["messages"][0]["content"], False)
 check("streaming forced", oa["stream"], True)
+
+# effort is only sent to models the catalogue says accept it
+oa = b.to_openai({"model": "glm-5.3", "max_tokens": 1000,
+                  "messages": [{"role": "user", "content": "hi"}],
+                  "thinking": {"type": "enabled", "budget_tokens": 10000}})
+check("effort forwarded", oa["reasoning_effort"], "high")
+oa = b.to_openai({"model": "deepseek-v4-flash", "max_tokens": 1000,
+                  "messages": [{"role": "user", "content": "hi"}],
+                  "thinking": {"type": "enabled", "budget_tokens": 10000}})
+check("no effort where unsupported", oa.get("reasoning_effort"), None)
+oa = b.to_openai({"model": "glm-5.1", "max_tokens": 1000,
+                  "messages": [{"role": "user", "content": "hi"}]})
+check("effort required defaults", oa.get("reasoning_effort"), "high")
 
 oa = b.to_openai({"model": "glm-5.3", "messages": [
     {"role": "assistant", "content": [

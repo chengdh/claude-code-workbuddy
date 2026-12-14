@@ -112,6 +112,11 @@ def main():
             json.dump(original, f)
         ienv = dict(env, CLAUDE_CONFIG_DIR=claude_dir)
 
+        # The picker rows must be exactly the curated set the bridge can translate.
+        model_list = run(["models"], env).stdout
+        curated_full = [ln.split()[0] for ln in model_list.splitlines() if ln.startswith("wb/")]
+        check("curated ids unique", len(set(curated_full)), len(curated_full))
+
         res = run(["integrate"], ienv)
         check("integrate exit", res.returncode, 0)
         merged = json.load(open(claude_settings))
@@ -121,7 +126,10 @@ def main():
         check("integrate default from env", merged["model"], "ark-code-latest")
         options = merged["modelPicker"]["options"]
         wb_rows = [r for r in options if r["model"].startswith("wb/")]
-        check("integrate curated rows", len(wb_rows), 8)
+        check("integrate curated rows", len(wb_rows), len(curated_full))
+        check("integrate rows match models",
+              [r["model"] for r in wb_rows],
+              curated_full)
         check("integrate kept upstream row", options[0]["model"], "ark-code-latest")
         check("integrate behavesAs", wb_rows[0].get("behavesAs"), "claude-sonnet-4-5")
 
@@ -132,7 +140,8 @@ def main():
         res = run(["integrate"], ienv)
         again = json.load(open(claude_settings))
         check("integrate idempotent rows",
-              len([r for r in again["modelPicker"]["options"] if r["model"].startswith("wb/")]), 8)
+              len([r for r in again["modelPicker"]["options"] if r["model"].startswith("wb/")]),
+              len(curated_full))
 
         res = run(["deintegrate"], ienv)
         check("deintegrate exit", res.returncode, 0)
