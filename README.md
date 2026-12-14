@@ -21,21 +21,23 @@ claude ──/v1/messages──►│
 
 ## /model 里有什么
 
-安装时会把 8 个 WorkBuddy 模型追加到 Claude Code 的 `modelPicker`，和你原有的模型并列：
+`wbctl integrate` 会把**你账号目录里的全部模型**追加到 Claude Code 的 `modelPicker`，和你原有的模型并列（当前 31 个）：
 
-| `wb/` 模型 | 窗口 | 说明 |
-| --- | --- | --- |
-| `wb/deepseek-v4-flash` | 1M | 快、便宜，默认 |
-| `wb/deepseek-v4.1-flash` | 1M | 新版 flash |
-| `wb/deepseek-v4-pro` | 1M | 强推理 |
-| `wb/glm-5.3` | 1M | 长上下文 |
-| `wb/glm-5.2` | 1M | 通用 |
-| `wb/kimi-k2.7` | 256k | |
-| `wb/kimi-k2.8-preview` | 1M | |
-| `wb/minimax-m3` | 512k | |
+| 厂商 | `wb/` 模型 |
+| --- | --- |
+| DeepSeek | `deepseek-v4.1-flash` · `deepseek-v4-flash` · `deepseek-v4-pro` · `deepseek-v3-2-volc` |
+| GLM | `glm-5.4` · `glm-5.3` · `glm-5.3-flash` · `glm-5.2` · `glm-5.1` · `glm-5v-turbo` |
+| Kimi | `kimi-k3.1-pro` · `kimi-k3-1` · `kimi-k2.8-preview` · `kimi-k2.7` · `kimi-k2.6` · `kimi-k2.5` |
+| MiniMax | `minimax-m4` · `minimax-m3.1-flash` · `minimax-m3` |
+| 混元 / 其他 | `hy4std` · `hy4flash` · `hy4flash-free` · `space-bunny` · `step-5` · `mimo-v2.6-pro` · `hunyuan-chat` |
+| 路由别名 | `auto` · `fast-model` · `balanced-model` · `deep-model` · `default` |
+
+模型表来自账号的真实目录（`GET /console/enterprises/personal/models`），窗口、输出上限和可用的 effort 等级都以目录为准。账号用不了的 id（`hy3`、`hy4-preview`、GLM 4.x、`minimax-m2.5` 等）不会出现在 `/model` 里，避免选了才报 `model_blocked`。
 
 `/model` 里回车保存的选择会成为新会话默认值；`s` 只对当前会话生效。
-`wbctl models --probe` 可以逐个实测你的账号能不能用。
+`wbctl models --probe` 会逐个真实发请求，验证你的账号能不能用。
+
+> 账号套餐变了（降级、活动结束）时，某些模型可能从目录里消失。重跑 `wbctl models --probe` 找出失效的，`wbctl integrate` 会重新对齐。
 
 ## 为什么不是简单的协议翻译
 
